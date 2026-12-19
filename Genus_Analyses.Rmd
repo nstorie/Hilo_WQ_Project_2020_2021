@@ -1,0 +1,758 @@
+---
+title: "Genus Level Figures and Stats"
+author: "Nic"
+date: "2026-12-17"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+#Upload packages& data
+```{r load data}
+
+
+
+library(dendsort)
+library(ComplexHeatmap)
+library(tidyverse)
+library(vegan)
+library(circlize) #for color selection in complex heatmap
+library(corrplot) #for correlation plots
+library(dendextend)
+library(ggh4x) # To set specific axis limits in facetwrap 
+
+#Load custiomm functions
+source("cull.otu.script.R")
+source("generate.long.format.script.R")
+
+
+#Read in relative abundance data & remove samples
+relabund = read.csv(file = "abundance_table_98.database.csv", header = TRUE)
+relabund.2 = subset(relabund, select = -c(P2_B6,P3_F8,P4_D5, #blanks
+                                          P1_B4, P1_D5, #Old Site 19
+                                          P4_D3, P4_D4, P3_H8,P4_A4, #Extra Sites
+                                          P1_POS, P2_POS, P3_POS, P4_POS #Plate positive controls
+                                          ))
+rownames(relabund.2) = relabund.2$OTUNumber
+relabund.2$taxa.string.genus =  paste(relabund.2$Family, relabund.2$Genus, sep="_") 
+
+#Read in metadata & remove samples
+metadata = read.csv(file = "metadata.csv", header = TRUE)
+metadata = metadata[ !(metadata$Sample_ID %in% c("P2_B6", "P3_F8","P4_D5","P4_A4", #blanks
+                                                 "P1_B4", "P1_D5", #Old Site 19
+                                                 "P1_D11")),]
+
+#Read in diversity metrics and remove samples
+diversity_metrics = read.csv(file = "all_alphaDiversity_98.summary.csv", header = T)
+colnames(diversity_metrics)[1] = "Sample_ID"
+diversity_metrics.2 = diversity_metrics[diversity_metrics$Sample_ID %in% metadata$Sample_ID,]
+
+
+#Updating Sample classification to reflect diacrital marks.
+metadata = metadata %>%
+ mutate(Sample_Combined = case_when(
+    Site == "20" ~ "Honoli'i Stream",
+    TRUE ~ Sample_Combined))
+
+#Reformating Date
+metadata$Date = as.Date(metadata$Date, format = "%B_%d_%Y")
+
+#Setting order level of sample classification 
+metadata$Sample_Combined = factor(metadata$Sample_Combined,
+                                           levels = c("OSDS", "US", "TS", "HGW", "LGW_LT", "LGW_HT", "RW", "Honoli'i Stream", "Outfall"))
+
+
+#Setting order level of Sites 
+metadata$Site = factor(metadata$Site,
+                                           levels = c("1", "2", "3", "4", "5", "6", "7", "8", "9", "10",
+                                                      "11", "12", "13", "14", "15", "16", "17", "18", "19", "20",
+                                                      "Cesspool", "Septic_Tank", "Effluent", "Manhole", 
+                                                      "Outfall"))
+
+#Setting order level of months
+metadata$Month = factor(metadata$Month,
+                                      levels = c("July", "August", "September", "October", "November", "December",
+                                                 "January", "February", "March", "April", "May", "June", "July_2021", "August_2021"))
+
+#Relabeling Months to differentiate between years
+metadata = metadata %>%
+  mutate(Month = case_when(
+    Month == "July" & Date %in% c("2021-07-22", "2021-07-21") ~ "July_2021",
+    Month == "August" & Sample_Combined == "Outfall" ~ "July_2021",
+    TRUE ~ Month
+  ))
+
+
+```
+
+#Model Function 
+## This linear model is used to identify taxa that are differentially enriched among Station Categories
+```{r} 
+#generate function for the lm that you will run
+
+genus.differential.model = function(x) {
+  
+  model = lm(x ~ Sample_Combined, data = genus.full.data , singular.ok = T)
+  
+  summary.model = anova(model)
+  
+}
+
+```
+
+#Initial culling using abundance/prevlance
+```{r}
+#Need to aggregate at Genus
+relabund.genus = aggregate(relabund.2[,2:294], by = list(relabund.2$taxa.string.genus), FUN = sum)
+
+#Make row names Genus, and remove extra row, then transpose to get to original form 
+rownames(relabund.genus) = relabund.genus$Group.1
+relabund.genus.trans = t(relabund.genus[,c(2:294)])
+
+#Cull abund
+#Current values below reflect construction of heatmap. Values were 3, 0.01, 0.02 for initial culling to identify differentially enriched taxa.
+# Translates as genus had a relative abundance >= 1% in a minumum of 5 samples, or retained if had a 2% relative abundance in any sample.
+culled.abund.genus = cull.abundance.prevalence(relabund.genus.trans, 5, 0.01, 0.02)
+culled.abund.genus.transpose = as.data.frame(t(culled.abund.genus))
+
+#Matching taxonomy with what is is found in culled abund. 
+taxo = as.data.frame(relabund.genus[,1])
+colnames(taxo)[1] = "taxa.string.genus"
+taxo.culled = as.data.frame(taxo[taxo$taxa.string.genus %in% colnames(culled.abund.genus),])
+colnames(taxo.culled)[1] = "OTUNumber"
+
+culled.long.table = generate.long.format.OTUs(culled.abund.genus.transpose,metadata,taxo.culled)
+colnames(culled.long.table)[2] = "Family_Genus"
+
+#Calculating Prevalence and angle transformation for normality
+culled.long.table = culled.long.table %>%
+  mutate(
+    Prevalence = ifelse(abund == 0, 0, 1),
+    trans.abund = asin(sqrt(abund))
+  )
+
+#Calculating summary statistics for Table S3 
+genus.summary.stats = culled.long.table %>%
+  filter(Sample_Combined %in% c("TS", "US", "OSDS")) %>%
+  group_by(Sample_Combined, Family_Genus) %>%
+  summarise(
+    Prevalence = (sum(Prevalence) / n()) * 100,
+    mean.abund = mean(abund) * 100,
+    sd.abund = sd(abund) * 100,
+    .groups = "drop"
+  )
+
+#Pivoting to wide format datatable
+wide.genus.summary.2 = genus.summary.stats %>%
+  pivot_wider(
+    names_from = Sample_Combined,
+    values_from = c(Prevalence, mean.abund, sd.abund),
+    names_vary = "slowest"
+  )
+
+```
+
+# Linear models to cull genera that were differentially abundant
+```{r}
+culled.abund.genus = as.data.frame(culled.abund.genus)
+
+#arcsinsqrt transform relative abundance data
+culled.abund.genus.transformed =asin(sqrt(culled.abund.genus))
+ 
+#Add Sample_ID column
+culled.abund.genus.transformed$Sample_ID = rownames(culled.abund.genus.transformed)
+
+#Merge with metadata
+genus.full.data = merge(culled.abund.genus.transformed, metadata, by.x = "Sample_ID", by.y = "Sample_ID")
+
+#apply models to data
+genus.model.results = apply(genus.full.data[,2:393], MARGIN = 2, FUN = genus.differential.model)
+
+#pull out pvales (and other info) from genus.differential.model
+#Need to unlist into DF
+genus.model.pvals = as.data.frame(unlist(genus.model.results))
+
+#Access just the p-values from the unlisted df and save in a new df
+genus.model.pvals1 = as.data.frame(genus.model.pvals[seq(9, 3919, by=10),]) 
+
+#Add Genus names
+genus.model.pvals1$Genus = names(genus.model.results) 
+
+#Update colnames
+colnames(genus.model.pvals1)[1] = "pvalues" 
+
+#Add new column with adjusted p-values
+genus.model.pvals1$padjust = p.adjust(genus.model.pvals1$pvalues, method="BH") 
+
+#Create new df groups that still have a sig. p-value after padjust
+genus.model.p.value.sig = subset(genus.model.pvals1, padjust <= 0.05)
+
+
+#Pull out OTU/Genus/Family that are significant after p adjustment from RAW ABUNDANCE culled.abund.genus
+padjust.genus = culled.abund.genus[ ,colnames(culled.abund.genus) %in% genus.model.p.value.sig$Genus]
+
+#Merge with metadata. First need to create column with sample id in first data frame. 
+padjust.genus$Sample_ID = rownames(padjust.genus)
+
+genus.padjust.merge = merge(padjust.genus, metadata, by.x = "Sample_ID", by.y = "Sample_ID") #This has raw relative abundance!!!!!
+rownames(genus.padjust.merge) = genus.padjust.merge$Unique.ID
+
+
+#Removing columns names that aren't helpful
+genus_to_remove = c("0319-6G20_0319-6G20_ge"
+,"ABY1_unclassified_ABY1_unclassified"
+,"Acaryochloridaceae_Acaryochloris_MBIC11017"
+,"Archaea_unclassified_Archaea_unclassified"
+,"Bacteria_unclassified_Bacteria_unclassified"
+,"Bacteroidia_unclassified_Bacteroidia_unclassified"
+,"Betaproteobacteriales_unclassified_Betaproteobacteriales_unclassified"
+,"BIrii41_BIrii41_ge"
+,"cvE6_cvE6_ge"
+,"Deltaproteobacteria_unclassified_Deltaproteobacteria_unclassified"
+,"Oxyphotobacteria_unclassified_Oxyphotobacteria_unclassified"
+,"Parcubacteria_unclassified_Parcubacteria_unclassified"
+,"Proteobacteria_unclassified_Proteobacteria_unclassified"
+,"Rhizobiales_Incertae_Sedis_Rhizobiales_Incertae_Sedis_unclassified"
+,"Subgroup_6_fa_Subgroup_6_ge"
+,"0319-6G20_0319-6G20_ge"  
+,"Alphaproteobacteria_unclassified_Alphaproteobacteria_unclassified"    
+,"BD7-8_fa_BD7-8_ge"           
+,"EV818SWSAP88_fa_EV818SWSAP88_ge"            
+,"JGI_0000069-P22_fa_JGI_0000069-P22_ge"          
+,"Microbacteriaceae_Candidatus_Aquiluna"    
+,"Candidatus_Abawacabacteria_fa_Candidatus_Abawacabacteria_ge"          
+,"Candidatus_Azambacteria_fa_Candidatus_Azambacteria_ge"                 
+,"Candidatus_Magasanikbacteria_fa_Candidatus_Magasanikbacteria_ge"      
+,"Candidatus_Peregrinibacteria_fa_Candidatus_Peregrinibacteria_ge"       
+,"Candidatus_Peribacteria_fa_Candidatus_Peribacteria_ge"                
+,"Candidatus_Woesebacteria_fa_Candidatus_Woesebacteria_ge"               
+,"Candidatus_Yanofskybacteria_fa_Candidatus_Yanofskybacteria_ge"     
+,"Obscuribacterales_fa_Obscuribacterales_ge"
+,"Obscuribacterales_fa_Obscuribacterales_ge"
+,"PeM15_fa_PeM15_ge"
+,"Phormidiaceae_Tychonema_CCAP_1459-11B" 
+,"RBG-13-54-9_fa_RBG-13-54-9_ge"    
+,"uncultured_fa_uncultured_ge"                                          
+,"uncultured_uncultured_ge"                                              
+,"Unknown_Family_uncultured"  
+,"Verrucomicrobiales_unclassified_Verrucomicrobiales_unclassified"
+, "Run-SP154_fa_Run-SP154_ge"       
+,"AKYH767_AKYH767_ge"
+,"T34_T34_ge"
+,"Bacteroidales_unclassified_Bacteroidales_unclassified"
+,"DEV007_DEV007_ge"
+,"OM190_fa_OM190_ge"
+,"PS1_clade_PS1_clade_ge"
+,"Rhizobiales_Incertae_Sedis_uncultured"
+,"Rhizobiales_unclassified_Rhizobiales_unclassified"
+,"Planctomycetales_unclassified_Planctomycetales_unclassified"
+,"Xenococcaceae_Chroococcidiopsis_PCC-6712"                          
+,"Xenococcaceae_Pleurocapsa_PCC-7319"
+,"Gammaproteobacteria_unclassified_Gammaproteobacteria_unclassified"
+,"Woesearchaeia_fa_Woesearchaeia_ge"
+,"Omnitrophicaeota_fa_Omnitrophicaeota_ge"
+,"Chlamydiales_Chlamydiales_unclassified"
+,"Flavobacteriales_unclassified_Flavobacteriales_unclassified"
+,"SM2D12_SM2D12_ge"
+,"Chlamydiales_unclassified_Chlamydiales_unclassified"
+,"Patescibacteria_unclassified_Patescibacteria_unclassified"
+,"Verrucomicrobiae_unclassified_Verrucomicrobiae_unclassified"
+,"Babeliales_unclassified_Babeliales_unclassified"
+)
+
+
+genus.padjust.merge = genus.padjust.merge[, !(colnames(genus.padjust.merge) %in% genus_to_remove)]
+
+
+#Setting dataframe in order of how I'd like it to be Sample Type > Site > Date for ComplexHeatmap
+genus.padjust.merge = genus.padjust.merge %>%
+  arrange(Sample_Combined, Site, Date)
+
+```
+
+#Creating the heatmap 
+```{r}
+#Angle transformation followed by z-score
+genus.padjust.subset = genus.padjust.merge[,c(2:238)]
+genus.padjust.subset.transformed = asin(sqrt(genus.padjust.subset))
+zscore.data.subset = t(scale(genus.padjust.subset.transformed))
+
+
+######### Clustering ###########
+#1) Choose distance metric
+our_dist_method = "euclidean"
+#2)Choose clustering method
+our_clust_method = "ward.D2"
+
+#Cluster rows but not columns
+set.seed(2025)
+row_clust = hclust(dist(zscore.data.subset, method = our_dist_method),
+                                method = our_clust_method)
+row_dend = as.dendrogram(row_clust)
+#Splitting modules 
+row_k = 9 
+
+#Split into modules
+#Note: sample clusts and analyt clusts will tell you which cluster each sample/analyte is in.
+microbe_cluster = cutree(row_clust, 
+                         k = row_k)
+
+
+#Get the name of each taxa per module
+taxa_by_cluster = split(names(microbe_cluster), microbe_cluster)
+taxa_by_cluster
+
+#Color coding each module for module annotation
+##Brown = TS
+##Red = OSDS
+##Blue = Outfall
+##Orange = US
+##Black = other
+cluster_colors.1 = c( "salmon4", #Cluster 1 =
+                    "black", #Cluster 2 
+                    "red", #CLuster 3 
+                    "steelblue", # Cluster 4
+                    "orange", # Cluster 5 
+                    "black", # Cluster 6
+                    "black" , #Cluster 7
+                    "black", #Cluster 8
+                    "black") #Cluster 9
+
+#Getting RAW relative abundnace sum per cluster per sample
+#1) Transpose abundance matrix to match z=score
+raw_RA = culled.abund.genus[, rownames(zscore.data.subset)]
+raw_RA$Sample_ID = rownames(raw_RA)
+
+raw_RA = merge(raw_RA, metadata, by.x = "Sample_ID", by.y = "Sample_ID")
+rownames(raw_RA) = raw_RA$Unique.ID
+raw_RA.2 = raw_RA[,c(1:238)] 
+
+abund_matrix = t(raw_RA) 
+abund_matrix.2 = abund_matrix[names(microbe_cluster), ]
+abund_matrix.3 = apply(abund_matrix.2, 2, as.numeric)
+rownames(abund_matrix.3) = rownames(abund_matrix.2)
+
+# Compute cluster-wise sums for each sample
+cluster_sums = sapply(1:row_k, function(k) {
+  taxa_in_cluster = names(microbe_cluster[microbe_cluster == k])
+  colSums(abund_matrix.3[taxa_in_cluster, , drop = FALSE])
+})
+
+cluster_sums = as.data.frame(cluster_sums)
+colnames(cluster_sums) = paste0("Cluster_", 1:row_k)
+rownames(cluster_sums) = colnames(abund_matrix.2)  # samples
+
+#Getting row order of cluster_sums to match column order of heatmpa
+cluster_sums.1 = cluster_sums[match(colnames(zscore.data.subset),
+                                   rownames(cluster_sums)), , drop = FALSE]
+
+
+#Cluster annotation
+cluster_sum_RA =  HeatmapAnnotation(
+  'Cluster Abundance' = anno_barplot(
+    cluster_sums.1,
+    gp = gpar(fill = cluster_colors.1, col = "black", lwd = 0.1),
+    border = T,
+    height = unit(3, "cm"),
+    bar_width = 0.9,
+    axis_param = list(side = "left")
+  )
+)
+
+# Dendrogram colors by cluster
+##Brown = TS
+##Red = OSDS
+##Blue = Outfall
+##Orange = US
+##Black = other
+cluster_colors.2 = c( "orange", #Cluster 1 
+                    "red",   # Cluster 2 
+                    "salmon4",       # Cluster 3 
+                    "steelblue", #CLuster 4 
+                    "black", # Cluster 5 
+                    "black", # Cluster 6
+                    "black", # Cluster 7
+                    "black",# Cluster 8
+                    "black") # Cluster 9
+
+row_dend_colored = color_branches (row_dend, k = row_k, col = cluster_colors.2)
+
+row_dend_colored = dendextend::set(
+  row_dend_colored,
+  "branches_lwd",
+  5
+)
+
+#Clipping z-score
+z_clipped = pmin(pmax(zscore.data.subset, -1), 5)
+
+#Setting color scheme for heatmap
+col_fun = colorRamp2(c(-1, 0, 5), c( "blue", "white", "red"))
+
+#pdf(file="~/Desktop/cluster_sum_genus_heatmap_all_samples1.pdf", width = 40, height = 40)
+
+all.samples = Heatmap(z_clipped,
+        col = col_fun,
+        cluster_rows = row_dend_colored,
+        row_split = 9,
+        cluster_columns = F,
+        column_split = factor(genus.padjust.merge$Sample_Combined,
+                                           levels = c("OSDS", "US", "TS", "HGW", "LGW_LT", "LGW_HT", "RW", "Honoli'i Stream", "Outfall")),
+        name = "Mean Genus z-score", 
+        #row_gap = unit(c(1), "mm"), 
+        #rect_gp = gpar(col = "white", lwd = .5), 
+        row_names_side = "left", 
+        row_dend_side = "left",   
+        row_names_max_width = max_text_width(rownames(z_clipped)), 
+        top_annotation = c(cluster_sum_RA),
+        border = T, 
+        row_names_gp = gpar(fontsize = 10), 
+        column_names_gp = gpar(fontsize = 7), 
+        show_column_dend = F, 
+        row_dend_width = unit( 3, "cm"))
+
+#draw(all.samples)
+
+#dev.off()
+```
+
+
+#Identifying wastewater contaminated samples
+```{r}
+
+US_cluster_taxa = c("Carnobacteriaceae_Trichococcus"          
+                    ,"Enterococcaceae_Enterococcus"             
+                    ,"Leptotrichiaceae_Leptotrichia"           
+                    ,"Moraxellaceae_Enhydrobacter"             
+                    ,"Moraxellaceae_Moraxellaceae_unclassified"
+                    ,"Moraxellaceae_Psychrobacter"   
+                    ,"Neisseriaceae_Uruburuella"                
+                    ,"Peptostreptococcaceae_Acetoanaerobium"    
+                    ,"Streptococcaceae_Lactococcus"             
+                    ,"Streptococcaceae_Streptococcus")
+
+Septage_cluster_taxa = c("Aeromonadaceae_Tolumonas"                     
+                ,"Bacteroidaceae_Bacteroides"                   
+                ,"Burkholderiaceae_Aquabacterium"              
+                ,"Clostridiaceae_1_Clostridium_sensu_stricto_1" 
+                ,"Desulfovibrionaceae_Desulfovibrio"            
+                ,"Eubacteriaceae_Eubacteriaceae_unclassified" 
+                ,"Eubacteriaceae_uncultured"                    
+                ,"Lachnospiraceae_Blautia"                      
+                ,"Lachnospiraceae_Lachnospiraceae_unclassified" 
+                ,"Methanobacteriaceae_Methanobrevibacter"       
+                ,"Peptostreptococcaceae_Romboutsia"             
+                ,"Prevotellaceae_Prevotella_9"                 
+                ,"Prevotellaceae_Prevotellaceae_unclassified"   
+                ,"Rhodocyclaceae_Propionivibrio"                
+                ,"Ruminococcaceae_Ruminococcaceae_unclassified" 
+                ,"Ruminococcaceae_Ruminococcus_1"              
+                ,"Weeksellaceae_Cloacibacterium")
+
+
+# US cluster sum
+genus.padjust.merge$US_abund = rowSums(
+  genus.padjust.merge[, US_cluster_taxa], 
+  na.rm = TRUE
+)
+
+# Septage taxa sum
+genus.padjust.merge$Septage_abund = rowSums(
+  genus.padjust.merge[, Septage_cluster_taxa], 
+  na.rm = TRUE
+)
+
+# Total of all both groups
+genus.padjust.merge$US_OSDS = 
+  genus.padjust.merge$US_abund +
+  genus.padjust.merge$Septage_abund
+
+#Quantiles for each group
+ww_quantiles = genus.padjust.merge %>%
+  filter (!Sample_Combined %in% c("TS", "US", "OSDS")) %>%
+  summarise(
+    across(
+      c(US_abund, Septage_abund, US_OSDS),
+      list(
+        Q25 = ~quantile(.x, 0.25, na.rm = TRUE),
+        Median = ~median(.x, na.rm = TRUE),
+        Q75 = ~quantile(.x, 0.75, na.rm = TRUE),
+        Max = ~max(.x, na.rm = TRUE)
+      )
+    ),
+    .groups = "drop"
+  )
+
+#Histogram
+genus.padjust.merge %>%
+  filter(!Sample_Combined %in% c("TS", "US", "OSDS")) %>%
+  ggplot(aes(x = US_OSDS)) +
+  geom_histogram()
+
+
+#Filtering to identify samples that exceeded 1% threshold
+##Untreated sewage module
+filtered_df.2 = genus.padjust.merge %>%
+  filter(!Sample_Combined %in% c("TS", "US", "OSDS")) %>%
+  group_by(Unique.ID) %>%
+  filter(
+    any(US_abund >= 0.01)
+  ) %>%
+  ungroup()
+
+unique(filtered_df.2$Unique.ID)
+median(filtered_df.2$US_abund)
+
+#Septage module
+filtered_df.3 = genus.padjust.merge %>%
+  filter(!Sample_Combined %in% c("TS", "US", "OSDS")) %>%
+  group_by(Unique.ID) %>%
+  filter(
+    any(Septage_abund >= 0.01)
+  ) %>%
+  ungroup()
+
+unique(filtered_df.3$Unique.ID)
+median(filtered_df.2$Septage_abund)
+
+#US + Septage modules
+filtered_df.5= genus.padjust.merge %>%
+  filter(!Sample_Type %in% c("TS", "US", "OSDS")) %>%
+  group_by(Unique.ID) %>%
+  filter(
+    any(US_OSDS >= 0.01)
+  ) %>%
+  ungroup()
+
+n_distinct(filtered_df.5$Unique.ID)
+median(filtered_df.5$US_OSDS)
+
+#Either or US or Septage modules
+filtered_df.6= genus.padjust.merge %>%
+  filter(!Sample_Type %in% c("TS", "US", "OSDS")) %>%
+  group_by(Unique.ID) %>%
+  filter(
+    any(US_abund >= 0.02) |
+    any(Septage_abund >= 0.02)
+  ) %>%
+  ungroup()
+
+n_distinct(filtered_df.6$Unique.ID)
+
+#Quantiles of each modules for each sample that exceeded thresholds 
+ww_quantiles.2 = filtered_df.6 %>%
+  summarise(
+    across(
+      c(US_abund, Septage_abund, US_OSDS ),
+      list(
+        Min = ~min(.x, na.rm = TRUE),
+        Q25 = ~quantile(.x, 0.25, na.rm = TRUE),
+        Median = ~median(.x, na.rm = TRUE),
+        Q75 = ~quantile(.x, 0.75, na.rm = TRUE),
+        Max = ~max(.x, na.rm = TRUE)
+      )
+    ),
+    .groups = "drop"
+  )
+
+#Looking at how patterns would change if threshold was changed to 2%
+genus.padjust.merge %>%
+  group_by(Site) %>%
+  summarise(
+    N_US = n_distinct(Unique.ID[US_abund >= 0.02]),
+    N_OSDS = n_distinct(Unique.ID[Septage_abund >= 0.02]))
+
+```
+
+#Plots examining physiochemical differences between likely sewage-contaminated samples and "clean"samples
+```{r}
+
+contam.vs.clean = genus.padjust.merge %>%
+  mutate(
+    status = if_else(
+      Unique.ID %in% filtered_df.6$Unique.ID,
+      "Wastewater-contaminated",
+      "Clean")) %>%
+ filter(Sample_Combined %in% c("HGW", "LGW_LT", "LGW_HT", "RW", "Honoli'i Stream", "Outfall"))
+
+arcobacter_high = contam.vs.clean %>%
+  filter(Vibrionaceae_Vibrio >= 0.01)
+
+parameters_to_compare = c("Salinity", "Delta15N_NO3","Temp", "pH", "Enterococcus.avg.", "Clostridium.avg.", 
+                          "NO2_NO3", "PO4", "H4SiO4", "NH4", "TDP", "DOC", "TDN", "Delta18O_NO3", "US_OSDS")
+
+contam.long = contam.vs.clean %>%
+  pivot_longer(
+    cols = all_of(parameters_to_compare),
+    names_to = "Variable",
+    values_to = "Value"
+  )
+
+ggplot(contam.long,aes (x = Sample_Combined, y = Value, color = status)) + 
+  stat_summary(fun = mean,
+               geom = "point",
+               position = position_dodge(width = 0.5),
+               size = 4,
+               na.rm = TRUE) +
+  stat_summary(fun.data = mean_cl_normal,
+               geom = "errorbar",
+               width = 0.5,
+               position = position_dodge(width = 0.5),
+               na.rm = TRUE) +
+  scale_color_manual(values = c(
+    "Wastewater-contaminated" = "red",
+    "Clean" = "blue"
+  )) + 
+  facet_wrap(~ Variable, scales = "free_y", nrow = 7) +
+   facetted_pos_scales(
+    y = list(
+      Variable == "pH" ~ scale_y_continuous(limits = c(6.5, 8.5)),
+      Variable == "Delta15N_NO3" ~ scale_y_continuous(limits = c(-10, 15)),
+      Variable == "Delta180_NO3" ~ scale_y_continuous(limits = c(-10, 15)),
+      Variable == "DOC" ~ scale_y_continuous(limits = c(0, 400)),
+      Variable == "H4SiO4" ~ scale_y_continuous(limits = c(0, 800)),
+      Variable == "NH4" ~ scale_y_continuous(limits = c(0, 5)),
+      Variable == "NO2_NO3" ~ scale_y_continuous(limits = c(0, 50)),
+      Variable == "PO4" ~ scale_y_continuous(limits = c(0, 6)),
+      Variable == "TDN" ~ scale_y_continuous(limits = c(0, 60)),
+      Variable == "TDP" ~ scale_y_continuous(limits = c(0, 5))
+    )
+  ) +
+  theme(legend.position = "bottom",
+        axis.text.x = element_text(size = 12),
+        axis.text.y = element_text(size = 12),
+        strip.text = element_text(size = 14, face = "bold"),
+        axis.title.x = element_blank())
+
+
+#ggsave("~/Desktop/both_moduels_physicochemcial_sewage_nosewage.png", width = 10, height = 15, unit = "in")
+
+
+#What samples surpassed Entero MPN threshold
+
+entero.high= genus.padjust.merge %>%
+  filter(!Sample_Type %in% c("TS", "US", "OSDS")) %>%
+  group_by(Unique.ID) %>%
+  filter(
+    any(Enterococcus.avg. >= 130)
+  ) %>%
+  ungroup()
+
+different = setdiff(entero.high$Unique.ID, filtered_df.6$Unique.ID )
+match = intersect(entero.high$Unique.ID, filtered_df.6$Unique.ID )
+
+enter.high.2 = genus.padjust.merge %>%
+  filter(Unique.ID %in% different)
+
+z.score.entero.high = zscore.data.subset[, colnames(zscore.data.subset) %in% different]
+
+#pdf(file="~/Desktop/entero.high.pdf", width = 20, height = 20)
+
+#Heatmap to Analyze samples that exceeded HDOH enterococcuss spp. beach action value of 130 MPN
+all.samples = Heatmap(z.score.entero.high,
+        col = col_fun,
+        cluster_rows = row_dend_colored,
+        row_split = 9,
+        cluster_columns = F,
+        name = "Mean Genus z-score", 
+        #row_gap = unit(c(1), "mm"), 
+        #rect_gp = gpar(col = "white", lwd = .5), 
+        row_names_side = "left", 
+        row_dend_side = "left",   
+        row_names_max_width = max_text_width(rownames(z.score.entero.high)), 
+        border = T, 
+        row_names_gp = gpar(fontsize = 10), 
+        column_names_gp = gpar(fontsize = 7), 
+        width = ncol(z.score.entero.high)*unit(3,"mm"), 
+        height = nrow(z.score.entero.high)*unit(3,"mm"),
+        show_column_dend = F, 
+        row_dend_width = unit( 3, "cm"))
+
+draw(all.samples)
+
+dev.off()
+
+
+```
+
+#Correlation between wastewater polluted samples amd other parameters
+```{r}
+
+library(corrplot)
+
+
+parameters_to_compare = c("Salinity", "Delta15N_NO3","Temp", "pH", "Enterococcus.avg.", "Clostridium.avg.", 
+                          "NO2_NO3", "PO4", "H4SiO4", "NH4", "TDP", "DOC", "TDN", "Delta18O_NO3", "US_abund", "General_abund", "US_OSDS")
+
+contam.vs.clean.2 = contam.vs.clean[, colnames(contam.vs.clean) %in% parameters_to_compare]
+
+contam.vs.clean.2 = contam.vs.clean.2 %>%
+  mutate(across(1:12, log1p), 
+         across(15:17, sqrt))
+
+#Need to log transfrom physical-chemical parameters and sqrt transform relative abudnance of modules
+
+
+cor.matrix = cor(contam.vs.clean.2,
+                  method = "pearson",
+                  use = "complete.obs")
+
+p.matrix = cor.mtest(contam.vs.clean.2, method = "pearson")
+
+#pdf("~/Desktop/corrplot.pdf", width = 10, height = 10)
+corrplot(cor.matrix,
+         method = "circle",
+         type = "upper",
+         p.mat = p.matrix$p,
+         sig.level = c(0.001, 0.01, 0.05),
+         insig = "label_sig",
+         pch.cex = 1,
+         tl.col = "black",
+         tl.cex = 0.8)
+
+
+#dev.off()
+
+```
+
+#Time series nutrients per station
+```{r}
+
+metadata.sites = subset(metadata, !(Sample_Combined %in% c("OSDS", "TS", "US", "Outfall")))
+metadata.sites$Month = factor(metadata.sites$Month,
+                                      levels = c("July", "August", "September", "October", "November", "December",
+                                                 "January", "February", "March", "April", "May", "June", "July_2021"))
+
+#Making graph week rain vs month rain 
+## Only need one site
+metadata.site6 = subset(metadata.sites, Site == "6")
+
+metadata.site6$Month_Rain= metadata.site6$Month_Rain_Sum - metadata.site6$Week_Rain_Sum
+
+rain_long = metadata.site6 |>
+  pivot_longer(
+    cols = c(Week_Rain_Sum, Month_Rain),
+    names_to = "Type",
+    values_to = "Rain"
+  )
+
+rain_long$Month = factor(rain_long$Month,
+                                      levels = c("July", "August", "September", "October", "November", "December",
+                                                 "January", "February", "March", "April", "May", "June", "July_2021"))
+
+ggplot(rain_long) +
+  geom_col(aes(x = Month, y = Rain, fill = Type)) +
+  labs(y = "Rainfall", fill = "Component") +
+   theme(axis.text.x = element_text(size = 8, angle = 90,)) +
+   scale_fill_manual(values = c(
+    "Month_Rain" = "lightblue",
+    "Week_Rain_Sum" = "blue"))
+
+#ggsave("~/Desktop/rain.temporal.patterns.pdf", width = 8, height = 5, unit = "in")
+
+
+```
+
+
