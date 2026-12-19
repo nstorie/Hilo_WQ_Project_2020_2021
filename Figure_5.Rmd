@@ -1,0 +1,305 @@
+---
+title: "Prevalence Abundance Graphs & Stats for comparing Genus among sample types"
+author: "Nic Storie"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r}
+library(tidyr)
+library(dplyr)
+library(devtools)
+library(tidyverse)
+library(vegan)
+library(corrplot) #for correlation plots
+library(multcompView)
+library(ggpubr)
+
+
+source("~/Desktop/R_Scripts/cull.otu.script.R")
+source("~/Desktop/R_Scripts/generate.long.format.script.R")
+
+
+relabund = read.csv(file = "abundance_table_98.database.csv", header = TRUE)
+relabund.2 = subset(relabund, select = -c(P2_B6,P3_F8,P4_D5, #blanks
+                                          P1_B4, P1_D5, #Old Site 19
+                                          P4_D3, P4_D4, P3_H8, #Extra Sites
+                                          P1_POS, P2_POS, P3_POS, P4_POS #Plate positive controls
+                                          ))
+rownames(relabund.2) = relabund.2$OTUNumber
+relabund.2$taxa.string.genus <-  paste(relabund.2$Family, relabund.2$Genus, sep="_") 
+
+metadata = read.csv(file = "metadata.csv", header = TRUE)
+metadata = metadata[ !(metadata$Sample_ID %in% c("P2_B6", "P3_F8","P4_D5", #blanks
+                                                 "P1_B4", "P1_D5", #Old Site 19
+                                                 "P1_D11")),]
+
+
+    
+```
+
+
+```{r}
+# Aggregate at Genus
+relabund.genus <- aggregate(relabund.2[,2:295], by = list(relabund.2$Genus), FUN = sum)
+rownames(relabund.genus) <- relabund.genus$Group.1
+relabund.genus.trans <- t(relabund.genus[, -1])
+
+# Cull
+culled.abund.genus <- cull.abundance.prevalence(relabund.genus.trans, 3, 0.01, 0.02)
+culled.abund.genus.transpose <- as.data.frame(t(culled.abund.genus))
+
+# Taxonomy
+taxo = as.data.frame(relabund.genus[,1])
+colnames(taxo)[1] = "Genus"
+taxo.culled = as.data.frame(taxo[taxo$Genus %in% colnames(culled.abund.genus),])
+colnames(taxo.culled)[1] = "OTUNumber"
+
+# Generate long format
+culled.long.table.genus <- generate.long.format.OTUs(culled.abund.genus.transpose, metadata, taxo.culled)
+
+culled.long.table.genus <- culled.long.table.genus %>%
+  mutate(
+    pa_1 = ifelse(abund == 0, 0, 1),
+    trans.abund = asin(sqrt(abund))
+  )
+
+colnames(culled.long.table.genus)[2] = "Genus"
+
+
+
+genera_of_interest = c("Acinetobacter", "Methanobrevibacter", "Tolumonas", "Synergistaceae_unclassified", "Eubacteriaceae_unclassified", "Enterobacteriaceae_unclassified",  #OSDS
+                       "Streptococcus", "Enhydrobacter", "Trichococcus", "Acetoanaerobium", "Psychrobacter", "Leptotrichia", "Cloacibacterium", "Lactococcus", #US
+                       "Chitinivorax", "Thiothrix", "Arcobacter", "Absconditabacteriales_(SR1)_ge", "Gracilibacteria_ge", "Parcubacteria_unclassified", "Leucobacter", "Mycobacterium", "Romboutsia", "Planctomicrobium", "Flavobacterium", "Pseudomonas", #TS
+                       "Bacteroides", "Clostridium_sensu_stricto_1", "Ruminococcus_1" #TS
+                       )
+
+
+wastewater.abund = subset(culled.long.table.genus, Sample_Type %in% c("US", "TS", "OSDS"))
+wastewater.abund$Sample_Type = factor(wastewater.abund$Sample_Type, levels = c("OSDS", "US", "TS"))
+
+summary.abund <- wastewater.abund %>%
+    group_by(Genus,Sample_Type) %>%
+    summarise(
+      Prevalence = (sum(pa_1) / n()) * 100,
+      mean.abund = mean(abund)*100,
+      sd.abund = sd(abund)*100,
+      se.abund = sd.abund / sqrt(n())
+    ) 
+
+
+genera_of_interest_abund = summary.abund %>%
+  filter(Genus %in% genera_of_interest)
+
+  
+ggplot(genera_of_interest_abund, aes(x = Prevalence, y = mean.abund, label = Genus)) +
+    geom_point() +
+    geom_hline(yintercept = c(1, 5), linetype = "longdash", color = "grey") +
+    geom_vline(xintercept = c(80, 100), linetype = "longdash", color = "grey") +
+    scale_x_continuous(name = "", breaks = seq(50, 100, 10), limits = c(50, 100)) +
+    scale_y_log10(name = "Mean Relative Abundance (%)", breaks = c(1, 5, 10, 20)) +
+    geom_errorbar(aes(ymin = mean.abund - se.abund, ymax = mean.abund + se.abund), width = 0.1) +
+    theme_classic() +
+    theme(
+      plot.title = element_text(hjust = 0.5, face = "bold", size = 12),
+      axis.text.x = element_text(size = 10),
+      axis.text.y = element_text(size = 10),
+      axis.title.y = element_text(size = 12),
+      legend.position = "none"
+    ) +
+    geom_text_repel(size = 3, max.overlaps = 25, min.segment.length = 0.1, point.padding = 0.4) +
+    facet_wrap (~Sample_Type, ncol = 1)
+
+
+#ggsave("~/Desktop/TEST.prevalence_abundance.pdf", width = 6, height = 11, units = "in" )
+
+
+#need to make TS its own plot
+
+ts.genera.abund = filter(genera_of_interest_abund, Sample_Type == "TS")
+
+ggplot(ts.genera.abund, aes(x = Prevalence, y = mean.abund, label = Genus)) +
+    geom_point() +
+    geom_hline(yintercept = c(1, 5), linetype = "longdash", color = "grey") +
+    geom_vline(xintercept = c(80, 100), linetype = "longdash", color = "grey") +
+    scale_x_continuous(name = "", breaks = seq(60, 100, 10), limits = c(60, 100)) +
+    scale_y_log10(name = "Mean Relative Abundance (%)", breaks = c(1,5,10)) +
+    geom_errorbar(aes(ymin = mean.abund - se.abund, ymax = mean.abund + se.abund), width = 0.1) +
+    theme_classic() +
+    theme(
+      plot.title = element_text(hjust = 0.5, face = "bold", size = 12),
+      axis.text.x = element_text(size = 10),
+      axis.text.y = element_text(size = 10),
+      axis.title.y = element_text(size = 12),
+      legend.position = "none"
+    ) +
+    geom_text_repel(size = 3, max.overlaps = 15, min.segment.length = 0.1, point.padding = 0.4) 
+
+#ggsave("~/Desktop/TEST.TS.prevalence_abundance.pdf", width = 6, height = 3.66, units = "in" )
+
+```
+```{r dotplots of genera}
+
+wastewater.abund = subset(culled.long.table.genus, Sample_Type %in% c("US", "TS", "OSDS"))
+wastewater.abund$Sample_Type = factor(wastewater.abund$Sample_Type, levels = c("OSDS", "US", "TS"))
+
+summary.abund <- wastewater.abund %>%
+    group_by(Genus,Sample_Type) %>%
+    summarise(
+      Prevalence = (sum(pa_1) / n()) * 100,
+      mean.abund = mean(abund),
+      sd.abund = sd(abund),
+      se.abund = sd.abund / sqrt(n())
+    ) 
+
+ 
+plot_genera <- function(genera_list, summary.abund) {
+  
+  genera_of_interest_abund <- summary.abund %>%
+    filter(Genus %in% genera_list) %>%
+    mutate(Genus = factor(Genus, levels = genera_list, ordered = TRUE))
+  
+  ggplot(genera_of_interest_abund, 
+         aes(x = 1, y = mean.abund, col = Sample_Type)) +
+    geom_point(size = 5) +
+    geom_errorbar(aes(ymax = mean.abund + se.abund,
+                      ymin = mean.abund - se.abund),
+                  size = 2) +
+    facet_wrap(~ Genus, ncol = 1, scales = "free_x") +
+    scale_y_log10() +
+    scale_color_manual(
+      name = "",
+      labels = c("OSDS Septage", "Untreated Sewage", "Treated Effluent"),
+      values = c("OSDS" = "firebrick1",
+                 "US"   = "darkorange",
+                 "TS"   = "salmon4")
+    ) +
+    coord_flip() +
+    labs(x = "", y = "Relative Abundance") +
+    theme_classic() +
+    theme(
+      legend.position = "bottom",
+      axis.ticks.y = element_blank(),
+      axis.text.y = element_blank()
+    )
+}
+
+# ---- Genera lists ----
+
+OSDS_genera <- c("Acinetobacter", "Methanobrevibacter", "Tolumonas", "Synergistaceae_unclassified")
+US_genera   <- c("Streptococcus", "Enhydrobacter", "Trichococcus", "Acetoanaerobium")
+TS_genera   <- c("Chitinivorax", "Thiothrix", "Absconditabacteriales_(SR1)_ge", "Mycobacterium")
+ALL_WW_genera <- c("Arcobacter", "Ruminococcus_1", "Clostridium_sensu_stricto_1", "Bacteroides")
+
+# ---- Make the plots ----
+
+OSDS_plot <- plot_genera(OSDS_genera, summary.abund)
+US_plot   <- plot_genera(US_genera, summary.abund)
+TS_plot   <- plot_genera(TS_genera, summary.abund)
+ALL_plot  <- plot_genera(ALL_WW_genera, summary.abund)
+ 
+
+#ggsave("~/Desktop/WW.OSDS.dotplot.pdf", OSDS_plot, height = 4, width = 4)
+#ggsave("~/Desktop/WW.US.dotplot.pdf",   US_plot,   height = 4, width = 4)
+#ggsave("~/Desktop/WW.TS.dotplot.pdf",   TS_plot,   height = 4, width = 4)
+#ggsave("~/Desktop/WW.ALL.dotplot.pdf",  ALL_plot,  height = 4, width = 4)
+
+```
+#Comparision stats (between sewage sources)
+```{r}
+
+summary_stats_genus = culled.long.table.genus %>%
+  group_by(Genus, Sample_Type) %>%
+                    dplyr::summarise(Prevalence = ((sum(pa_1)/ n()) * 100), trans.mean.abund = (mean(trans.abund)), trans.sd.abund = sd(trans.abund), trans.se.abund = trans.sd.abund/sqrt(length(culled.long.table.genus)))
+
+summary_stats_genus$mean.abund = (sin(summary_stats_genus$trans.mean.abund))^2 * 100
+summary_stats_genus$sd.abund = (sin(summary_stats_genus$trans.sd.abund))^2* 100
+summary_stats_genus$se.abund = (sin(summary_stats_genus$trans.se.abund))^2* 100
+
+sewage.culled.genus = filter(culled.long.table.genus, Sample_Type == c("OSDS", "US", "TS" ))
+
+
+perform_anova_tukey <- function(data, genus_name, exclude_sample_type = NULL) {
+  
+  # Filter the data for the given genus and (optionally) exclude specific sample types
+  filtered_data <- data %>%
+    filter(Genus == genus_name & (is.null(exclude_sample_type) | !Sample_Type %in% exclude_sample_type))
+  
+  # Run the ANOVA model
+  model <- aov(trans.abund ~ Sample_Type, data = filtered_data)
+  
+  # Print ANOVA summary
+  print(summary(model))
+  
+  # Perform Tukey's HSD test
+  tukey_result <- TukeyHSD(model, conf.level = 0.95)
+  print(tukey_result)
+  
+  # Generate compact letter display (CLD)
+  cld_result <- multcompLetters4(model, tukey_result, Letters = LETTERS)
+  return(cld_result)
+}
+
+# Now, run the analysis for different genera
+
+# For Acinetobacter (all sample types)
+acinetobacter_cld <- perform_anova_tukey(sewage.culled.genus, "Acinetobacter")
+print(acinetobacter_cld)
+
+# For Arcobacter (excluding OSDS)
+arcobacter_cld <- perform_anova_tukey(sewage.culled.genus, "Arcobacter", exclude_sample_type = "OSDS")
+print(arcobacter_cld)
+
+#Methanobrevibacter
+Methanobrevibacter_cld <- perform_anova_tukey(sewage.culled.genus, "Methanobrevibacter")
+print(Methanobrevibacter_cld)
+
+#Methanosphaera
+Methanosphaera_cld <- perform_anova_tukey(sewage.culled.genus, "Methanosphaera")
+print(Methanosphaera_cld)
+
+
+#Ruminococcus
+Ruminococcus_cld <- perform_anova_tukey(sewage.culled.genus, "Ruminococcus_1")
+print(Ruminococcus_cld)
+
+ 
+#Acetoanaerobium
+Acetoanaerobium_cld <- perform_anova_tukey(sewage.culled.genus, "Acetoanaerobium")
+print(Acetoanaerobium_cld)
+
+#Cloacibacterium
+Cloacibacterium_cld <- perform_anova_tukey(sewage.culled.genus, "Cloacibacterium")
+print(Cloacibacterium_cld)
+
+#Cloacibacterium
+Streptococcus_cld <- perform_anova_tukey(sewage.culled.genus, "Streptococcus")
+print(Streptococcus_cld)
+
+#Leptotrichia
+Leptotrichia_cld <- perform_anova_tukey(sewage.culled.genus, "Leptotrichia")
+print(Leptotrichia_cld)
+
+
+#Trichococcus
+Trichococcus_cld <- perform_anova_tukey(sewage.culled.genus, "Trichococcus")
+print(Trichococcus_cld)
+
+#Enhydrobacter
+Enhydrobacter_cld <- perform_anova_tukey(sewage.culled.genus, "Enhydrobacter")
+print(Enhydrobacter_cld)
+
+#Clostridium_sensu_stricto_1
+Clostridium_sensu_stricto_1_cld <- perform_anova_tukey(sewage.culled.genus, "Clostridium_sensu_stricto_1")
+print(Clostridium_sensu_stricto_1_cld)
+
+#Bacteroides
+Bacteroides_cld <- perform_anova_tukey(sewage.culled.genus, "Ruminococcus_1")
+print(Bacteroides_cld)
+
+#Mycobacterium
+Mycobacterium_cld <- perform_anova_tukey(sewage.culled.genus, "Mycobacterium")
+print(Mycobacterium_cld)
+
+
+```
